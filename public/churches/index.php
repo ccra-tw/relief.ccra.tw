@@ -33,13 +33,13 @@ if ($pw) echo '<p class="card">初始密碼（只顯示這一次，請交給教�
 echo '<h2>從名錄綁定教會</h2><form><input name=q value="' . h($_GET['q'] ?? '') . '" placeholder="教會名稱（至少 2 字）"><button>搜尋名錄</button></form>';
 if ($found !== null) {
     if (!$found) echo '<p class="note">名錄查無符合的教會。若確定不在名錄，請用下方「名錄新增申請」。</p>';
-    else { echo '<table><tr><th>oid</th><th>名稱</th><th>地址</th><th>綁定到區域</th></tr>';
-        foreach ($found as $c) echo "<tr><td>" . h($c['oid']) . "</td><td>" . h($c['name']) . "</td><td>" . h($c['city'] . $c['town'] . $c['address']) . "</td><td><form method=post><input type=hidden name=csrf value=\"$tok\"><input type=hidden name=act value=bind><input type=hidden name=oid value=\"" . h($c['oid']) . "\">$areaSel <button>綁定</button></form></td></tr>";
+    else { echo '<table class=stack><tr><th>oid</th><th>名稱</th><th>地址</th><th>綁定到區域</th></tr>';
+        foreach ($found as $c) echo "<tr><td data-label=oid>" . h($c['oid']) . "</td><td data-label=名稱>" . h($c['name']) . "</td><td data-label=地址>" . h($c['city'] . $c['town'] . $c['address']) . "</td><td data-label=綁定到區域><form method=post><input type=hidden name=csrf value=\"$tok\"><input type=hidden name=act value=bind><input type=hidden name=oid value=\"" . h($c['oid']) . "\">$areaSel <button>綁定</button></form></td></tr>";
         echo '</table>'; }
 }
 
-echo '<h2>已綁定的教會</h2><table><tr><th>名稱</th><th>oid</th><th>區域</th><th>綁定日期</th><th></th><th></th></tr>';
-foreach ($churches as $c) echo '<tr><td>' . h($c['name']) . '</td><td>' . h($c['oid']) . '</td><td>' . h("{$c['rcode']}-{$c['acode']}") . '</td><td>' . h(date('Y-m-d', strtotime($c['bound_at']))) . '</td><td><a href="/churches/account.php?oid=' . h($c['oid']) . '">收款帳戶' . ($c['account_no'] ? '' : '（未設定）') . '</a></td><td><a href="/churches/notes.php?oid=' . h($c['oid']) . '">紀錄（' . (int)$c['n_notes'] . '）</a></td></tr>';
+echo '<h2>已綁定的教會</h2><table class=stack><tr><th>名稱</th><th>oid</th><th>區域</th><th>綁定日期</th><th></th><th></th></tr>';
+foreach ($churches as $c) echo '<tr><td data-label=名稱>' . h($c['name']) . '</td><td data-label=oid>' . h($c['oid']) . '</td><td data-label=區域>' . h("{$c['rcode']}-{$c['acode']}") . '</td><td data-label=綁定日期>' . h(date('Y-m-d', strtotime($c['bound_at']))) . '</td><td><a href="/churches/account.php?oid=' . h($c['oid']) . '">收款帳戶' . ($c['account_no'] ? '' : '（未設定）') . '</a></td><td><a href="/churches/notes.php?oid=' . h($c['oid']) . '">紀錄（' . (int)$c['n_notes'] . '）</a></td></tr>';
 echo '</table>';
 
 echo "<h2>名錄新增申請（不在名錄的教會）</h2><form method=post class=card><input type=hidden name=csrf value=\"$tok\"><input type=hidden name=act value=add>";

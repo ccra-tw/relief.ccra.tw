@@ -88,5 +88,14 @@ table.hh input{width:100%;min-width:90px}.hh td,.hh th{padding:4px}
   header.top{padding:8px 14px;position:static}.me{margin-left:0;width:100%;justify-content:space-between}.me>span{text-align:left}
   nav{width:100%;overflow-x:auto;flex-wrap:nowrap}nav a{white-space:nowrap}
   main{padding:18px 14px 32px}h1{font-size:22px}
+  /* table.stack：手機改成一列一張卡片，欄名放在值前面（熊哥 11/20：教會名稱被擠成一字一行） */
+  table.stack,table.stack tbody,table.stack tr,table.stack td{display:block;width:100%}
+  table.stack{border:0;background:none}
+  table.stack tr:first-child{display:none}
+  table.stack tr{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:0 0 10px;padding:6px 0}
+  table.stack td{border:0;padding:4px 12px;overflow-wrap:anywhere}
+  table.stack td[data-label]::before{content:attr(data-label);display:inline-block;min-width:4.5em;margin-right:8px;color:var(--muted);font-size:13px;font-weight:700}
+  table.stack td:empty{display:none}
+  table.stack form select{max-width:100%}
 }
 @media print{header.top,footer.foot,nav{display:none}body{background:#fff}}

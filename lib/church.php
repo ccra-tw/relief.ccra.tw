@@ -114,7 +114,7 @@ function church_add_close(int $reqId, string $closedAt): ?string {
         return null;
     } catch (Throwable $e) {
         if ($db->inTransaction()) $db->rollBack();
-        return '結案寫入失敗：' . mb_substr($e->getMessage(), 0, 150);
+        return '結案寫入失敗（錯誤編號 ' . church_err_ref('close', $reqId, $e) . '，請找資訊部）';
     }
 }
 
@@ -145,8 +145,15 @@ function church_add_bind_approved(int $reqId, string $oid, ?array $u = null): ?s
         return null;
     } catch (Throwable $e) {
         if ($db->inTransaction()) $db->rollBack();
-        return '綁定失敗：' . mb_substr($e->getMessage(), 0, 150);
+        return '綁定失敗（錯誤編號 ' . church_err_ref('bind', $reqId, $e) . '，請找資訊部）';
     }
+}
+
+// 資料庫例外的細節只進伺服器日誌，畫面與 _check 只放固定訊息＋錯誤編號（大沈 12/01：不把 SQL 錯誤內容顯示給同工）
+function church_err_ref(string $where, int $reqId, Throwable $e): string {
+    $ref = date('md-His') . '-' . bin2hex(random_bytes(2));
+    error_log("relief church_add $where req=$reqId ref=$ref " . get_class($e) . ': ' . $e->getMessage());
+    return $ref;
 }
 
 // 可以提出急難申請的教會：已綁定且啟用（不在名錄、或名錄還沒核可的，church 表裡根本沒有它）

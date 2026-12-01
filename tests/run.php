@@ -163,6 +163,7 @@ $db->exec("CREATE TRIGGER test_fail_audit BEFORE INSERT ON audit_log FOR EACH RO
 $e = church_add_close($fid, '2026-12-01 14:20:00');
 $db->exec("DROP TRIGGER test_fail_audit ON audit_log"); $db->exec("DROP FUNCTION test_fail_audit()");
 ok(is_string($e) && $e !== 'gone' && $row('測試稽核失敗教會')['status'] === 'submitted' && $row('測試稽核失敗教會')['code'] === null, '結案：稽核寫入失敗 → 退件一併還原、申請仍待核可（下次再查）');
+ok(str_contains($e, '錯誤編號') && !str_contains($e, 'test audit failure'), '結案失敗訊息只給錯誤編號，不帶資料庫例外內容（細節進伺服器日誌）');
 // 同工手動「登記核可」走同一條交易化寫入（大沈 12/01 二審）
 $mk('測試手動同區已綁教會', 7090, $aA); $mid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試手動同區已綁教會'")->fetchColumn();
 ok(church_add_approved($W, $mid, '900009') === null && $row('測試手動同區已綁教會')['status'] === 'approved', '手動核可：oid 已綁在同一區域（前次綁好但改申請失敗）→ 重試只補登申請狀態');

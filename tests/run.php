@@ -124,10 +124,52 @@ ok(str_contains((string)church_bind($W, '900002', $aB), '所屬區辦'), '不能
 ok(str_contains((string)church_bind($W, '900001', $aA), '已經綁定'), '同一個 oid 不能綁兩次（oid 為唯一鍵）');
 ok(str_contains((string)church_bind($W, '999999', $aA), '查無'), '名錄沒有的 oid 綁不了');
 ok(church_can_apply('900001') && !church_can_apply('900003'), '只有已綁定的教會可以提出急難申請');
-ok(church_add_request($W, ['name' => '測試未登錄教會', 'tel' => '00-0000000', 'city' => '測試市', 'address' => '測試路9號', 'area_id' => $aA]) === null, '不在名錄的教會送出新增申請');
+ok(str_contains((string)church_add_request($W, ['name' => '測試未登錄教會', 'tel' => '00-0000000', 'city' => '測試市', 'address' => '測試路9號', 'area_id' => $aA]), '必填'), '新增申請缺 Email／郵遞區號／鄉鎮區擋下（名錄必填）');
+ok(church_add_request($W, ['name' => '測試未登錄教會', 'tel' => '00-0000000', 'email' => 'c@example.test', 'zipcode' => '100', 'city' => '測試市', 'town' => '測試區', 'address' => '測試路9號', 'area_id' => $aA]) === null, '不在名錄的教會送出新增申請');
 $addId = (int)$db->query("SELECT id FROM church_add_request ORDER BY id DESC LIMIT 1")->fetchColumn();
 ok(!church_can_apply('900003'), '名錄核可前仍不能申請');
 ok(church_add_approved($W, $addId, '900003') === null && church_can_apply('900003'), '名錄核可並填回 oid 後可以申請');
+// add_status 自動對帳（假資料：fixtures 的 status 表；大沈 12/01 審查後改：查無不自動退件、綁定在交易內、失敗記原因）
+$sent = $GLOBALS['dir_last_add'] ?? [];
+ok(!array_diff(DIR_ADD_REQUIRED, array_keys(array_filter($sent, fn($v) => trim((string)$v) !== ''))) && !array_key_exists('area', $sent), '送名錄的欄位含必填九欄（town 不是 area）');
+ok(str_contains((string)(dir_add(['ocname' => 'x', 'passwd' => 'x', 'code' => 'TW', 'tel' => '1', 'email1' => 'a@b', 'city' => 'c', 'area' => 'd', 'zipcode' => '1', 'address' => 'e'])['error_message'] ?? ''), 'town'), '假名錄也照必填檢查（送 area 不送 town 會被擋）');
+$addSn = (string)(json_decode((string)$db->query("SELECT api_response FROM church_add_request WHERE id = $addId")->fetchColumn(), true)['sn'] ?? '');
+ok($addSn !== '', '新增申請記下名錄回的 sn');
+$mk = function (string $name, int $sn, int $area, string $fp = 'fixture') use ($db, $W) {
+    $db->prepare("INSERT INTO church_add_request (name, tel, email, zipcode, city, town, address, area_id, api_response, requested_by) VALUES (?,'00','t@example.test','100','測試市','測試區','測試路',?,?::jsonb,?)")
+       ->execute([$name, $area, json_encode(['success' => true, 'sn' => $sn, '_key_fp' => $fp]), $W['id']]);
+};
+$mk('測試待核可教會', 7002, $aA); $mk('測試查無教會', 7003, $aA); $mk('測試審核中教會', 7004, $aA);
+$mk('測試金鑰不一致教會', 7002, $aA, 'otherkey'); $mk('測試跨區衝突教會', 7006, $aB);
+$mk('測試結案不新增教會', 7008, $aA); $mk('測試舊申請無指紋教會', 7002, $aA, '');
+$k = church_add_check();
+$row = fn($n) => $db->query("SELECT status, api_response->'_check'->>'code' AS code FROM church_add_request WHERE name = '$n'")->fetch();
+ok($row('測試待核可教會')['status'] === 'approved' && church_can_apply('900009'), 'add_status 核可 → 交易內填回 oid 並綁定');
+ok($row('測試查無教會')['status'] === 'submitted' && $row('測試查無教會')['code'] === 'not_found', 'add_status 查無 → 不自動退件，記「待人工確認」');
+ok($row('測試審核中教會')['status'] === 'submitted' && $row('測試審核中教會')['code'] === 'pending', 'add_status 審核中 → 維持等待');
+ok($row('測試金鑰不一致教會')['status'] === 'submitted' && $row('測試金鑰不一致教會')['code'] === 'key_mismatch', '送出與查詢金鑰不同 → 不解讀結果，記金鑰不一致');
+ok($row('測試跨區衝突教會')['status'] === 'submitted' && $row('測試跨區衝突教會')['code'] === 'bind_failed', '核可但 oid 已綁在別區 → 不動、記綁定失敗');
+ok($row('測試結案不新增教會')['status'] === 'rejected' && $row('測試結案不新增教會')['code'] === 'closed', 'add_status 結案不新增（closed）→ 改 rejected 停止輪詢、記結案');
+ok($row('測試舊申請無指紋教會')['status'] === 'submitted' && $row('測試舊申請無指紋教會')['code'] === 'key_unknown', '沒有 _key_fp 的舊申請 → 記「送出金鑰未記錄」，不說成金鑰不一致');
+ok($k === ['approved' => 1, 'closed' => 1, 'unconfirmed' => 3, 'pending' => 1, 'failed' => 1], '排程摘要五類筆數正確');
+// closed 結案的寫入（大沈 12/01 三審）：同工已先核可 → 不寫退件、不計數；稽核寫不進去 → 整筆還原
+$mk('測試先人工核可再結案教會', 7008, $aA); $pid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試先人工核可再結案教會'")->fetchColumn();
+$db->exec("UPDATE church_add_request SET status='approved' WHERE id = $pid");   // 模擬：排程讀到 submitted 之後，同工搶先登記核可
+$nAud = fn($id) => (int)$db->query("SELECT count(*) FROM audit_log WHERE target_type='church_add_request' AND target_id='$id' AND detail->>'reason'='directory_closed'")->fetchColumn();
+ok(church_add_close($pid, '2026-12-01 14:20:00') === 'gone' && $row('測試先人工核可再結案教會')['status'] === 'approved' && $nAud($pid) === 0, '結案：同工已先核可 → 申請維持核可、不寫退件稽核、回 gone 不計數');
+$mk('測試稽核失敗教會', 7008, $aA); $fid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試稽核失敗教會'")->fetchColumn();
+$db->exec("CREATE OR REPLACE FUNCTION test_fail_audit() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN IF NEW.target_type = 'church_add_request' AND NEW.target_id = '$fid' THEN RAISE EXCEPTION 'test audit failure'; END IF; RETURN NEW; END \$\$");
+$db->exec("CREATE TRIGGER test_fail_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION test_fail_audit()");
+$e = church_add_close($fid, '2026-12-01 14:20:00');
+$db->exec("DROP TRIGGER test_fail_audit ON audit_log"); $db->exec("DROP FUNCTION test_fail_audit()");
+ok(is_string($e) && $e !== 'gone' && $row('測試稽核失敗教會')['status'] === 'submitted' && $row('測試稽核失敗教會')['code'] === null, '結案：稽核寫入失敗 → 退件一併還原、申請仍待核可（下次再查）');
+// 同工手動「登記核可」走同一條交易化寫入（大沈 12/01 二審）
+$mk('測試手動同區已綁教會', 7090, $aA); $mid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試手動同區已綁教會'")->fetchColumn();
+ok(church_add_approved($W, $mid, '900009') === null && $row('測試手動同區已綁教會')['status'] === 'approved', '手動核可：oid 已綁在同一區域（前次綁好但改申請失敗）→ 重試只補登申請狀態');
+$mk('測試手動跨區教會', 7091, $aB); $xid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試手動跨區教會'")->fetchColumn();
+ok(str_contains((string)church_add_approved($W, $xid, '900003'), '所屬區辦') && $row('測試手動跨區教會')['status'] === 'submitted', '手動核可：別區的申請擋下、申請不動');
+$nb = (int)$db->query("SELECT count(*) FROM church")->fetchColumn();
+ok(str_contains((string)church_add_approved($W, $mid, '900009'), '找不到待處理') && (int)$db->query("SELECT count(*) FROM church")->fetchColumn() === $nb, '手動核可：已核可的申請再按一次不會重複寫');
 
 echo "教會紀錄\n";
 ok(church_note_add($W, '900001', ['contact_kind' => '電訪', 'contact_content' => '測試電訪內容', 'note_date' => date('Y-m-d'), 'assessment' => '測試評估：合作順利', 'remark' => '測試備註']) === null, '區辦社工為自己區辦的教會新增紀錄');

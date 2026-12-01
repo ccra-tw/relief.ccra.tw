@@ -152,6 +152,17 @@ ok($row('測試跨區衝突教會')['status'] === 'submitted' && $row('測試跨
 ok($row('測試結案不新增教會')['status'] === 'rejected' && $row('測試結案不新增教會')['code'] === 'closed', 'add_status 結案不新增（closed）→ 改 rejected 停止輪詢、記結案');
 ok($row('測試舊申請無指紋教會')['status'] === 'submitted' && $row('測試舊申請無指紋教會')['code'] === 'key_unknown', '沒有 _key_fp 的舊申請 → 記「送出金鑰未記錄」，不說成金鑰不一致');
 ok($k === ['approved' => 1, 'closed' => 1, 'unconfirmed' => 3, 'pending' => 1, 'failed' => 1], '排程摘要五類筆數正確');
+// closed 結案的寫入（大沈 12/01 三審）：同工已先核可 → 不寫退件、不計數；稽核寫不進去 → 整筆還原
+$mk('測試先人工核可再結案教會', 7008, $aA); $pid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試先人工核可再結案教會'")->fetchColumn();
+$db->exec("UPDATE church_add_request SET status='approved' WHERE id = $pid");   // 模擬：排程讀到 submitted 之後，同工搶先登記核可
+$nAud = fn($id) => (int)$db->query("SELECT count(*) FROM audit_log WHERE target_type='church_add_request' AND target_id='$id' AND detail->>'reason'='directory_closed'")->fetchColumn();
+ok(church_add_close($pid, '2026-12-01 14:20:00') === 'gone' && $row('測試先人工核可再結案教會')['status'] === 'approved' && $nAud($pid) === 0, '結案：同工已先核可 → 申請維持核可、不寫退件稽核、回 gone 不計數');
+$mk('測試稽核失敗教會', 7008, $aA); $fid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試稽核失敗教會'")->fetchColumn();
+$db->exec("CREATE OR REPLACE FUNCTION test_fail_audit() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN IF NEW.target_type = 'church_add_request' AND NEW.target_id = '$fid' THEN RAISE EXCEPTION 'test audit failure'; END IF; RETURN NEW; END \$\$");
+$db->exec("CREATE TRIGGER test_fail_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION test_fail_audit()");
+$e = church_add_close($fid, '2026-12-01 14:20:00');
+$db->exec("DROP TRIGGER test_fail_audit ON audit_log"); $db->exec("DROP FUNCTION test_fail_audit()");
+ok(is_string($e) && $e !== 'gone' && $row('測試稽核失敗教會')['status'] === 'submitted' && $row('測試稽核失敗教會')['code'] === null, '結案：稽核寫入失敗 → 退件一併還原、申請仍待核可（下次再查）');
 // 同工手動「登記核可」走同一條交易化寫入（大沈 12/01 二審）
 $mk('測試手動同區已綁教會', 7090, $aA); $mid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試手動同區已綁教會'")->fetchColumn();
 ok(church_add_approved($W, $mid, '900009') === null && $row('測試手動同區已綁教會')['status'] === 'approved', '手動核可：oid 已綁在同一區域（前次綁好但改申請失敗）→ 重試只補登申請狀態');

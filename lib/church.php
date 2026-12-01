@@ -80,7 +80,9 @@ function church_add_check(): array {
             $err = church_add_bind_approved((int)$r['id'], (string)$st['oid']);
             if ($err === null) $c['approved']++; else { church_add_note((int)$r['id'], 'bind_failed', $err); $c['failed']++; }
         } elseif (!empty($st['success']) && ($st['status'] ?? '') === 'closed') {
-            church_add_close((int)$r['id'], (string)($st['closed_at'] ?? '')); $c['closed']++;
+            $err = church_add_close((int)$r['id'], (string)($st['closed_at'] ?? ''));
+            if ($err === null) $c['closed']++;
+            elseif ($err !== 'gone') { church_add_note((int)$r['id'], 'close_failed', $err); $c['failed']++; }
         } elseif (!empty($st['success']) && ($st['status'] ?? '') === 'pending') {
             church_add_note((int)$r['id'], 'pending', '名錄審核中'); $c['pending']++;
         } elseif (empty($st['success']) && str_contains((string)($st['error_message'] ?? ''), '查無')) {
@@ -98,12 +100,22 @@ function church_add_note(int $reqId, string $code, string $msg): void {
         ->execute([$code, $msg, $reqId]);
 }
 
-// 名錄結案不新增：申請改 rejected（不再輪詢），原因記在 _check
-function church_add_close(int $reqId, string $closedAt): void {
+// 名錄結案不新增：交易內「條件更新為 rejected（RETURNING 確認真的改到）＋稽核」，提交成功才算結案（大沈 12/01 三審）
+// 回傳 null＝已結案；'gone'＝這段時間同工已先處理（不再是 submitted），什麼都不寫；其他字串＝失敗原因（整筆還原）
+function church_add_close(int $reqId, string $closedAt): ?string {
     $msg = '名錄結案不新增' . ($closedAt !== '' ? "（{$closedAt}）" : '') . '：請到名錄確認是否已有這間教會，有就用上方搜尋綁定';
-    rdb()->prepare("UPDATE church_add_request SET status='rejected', decided_at=now(), api_response = COALESCE(api_response, '{}'::jsonb) || jsonb_build_object('_check', jsonb_build_object('code', 'closed', 'msg', ?::text, 'at', now())) WHERE id = ? AND status = 'submitted'")
-        ->execute([$msg, $reqId]);
-    audit('update', 'church_add_request', $reqId, ['status' => 'rejected', 'reason' => 'directory_closed', 'closed_at' => $closedAt, 'actor' => 'church_add_check']);
+    $db = rdb(); $db->beginTransaction();
+    try {
+        $u = $db->prepare("UPDATE church_add_request SET status='rejected', decided_at=now(), api_response = COALESCE(api_response, '{}'::jsonb) || jsonb_build_object('_check', jsonb_build_object('code', 'closed', 'msg', ?::text, 'at', now())) WHERE id = ? AND status = 'submitted' RETURNING id");
+        $u->execute([$msg, $reqId]);
+        if ($u->fetchColumn() === false) { $db->rollBack(); return 'gone'; }
+        audit('update', 'church_add_request', $reqId, ['status' => 'rejected', 'reason' => 'directory_closed', 'closed_at' => $closedAt, 'actor' => 'church_add_check']);
+        $db->commit();
+        return null;
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        return '結案寫入失敗：' . mb_substr($e->getMessage(), 0, 150);
+    }
 }
 
 // 名錄核可後綁定（排程與同工手動共用）：交易內完成「建教會＋申請改 approved＋稽核」，任何一步失敗整筆還原；回傳錯誤訊息或 null

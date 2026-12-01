@@ -32,13 +32,16 @@ function church_bind(array $u, string $oid, int $areaId): ?string {
 function church_add_request(array $u, array $f): ?string {
     $areaId = (int)($f['area_id'] ?? 0);
     if (!can_use_area($u, $areaId)) return '只能為您所屬區辦底下的區域提出。';
-    foreach (['name' => '教會名稱', 'tel' => '電話', 'city' => '縣市', 'address' => '地址'] as $k => $label)
+    // 名錄 add_data 必填：名稱、電話、Email、郵遞區號、縣市、鄉鎮區、地址（少一個名錄就整筆擋下）
+    foreach (['name' => '教會名稱', 'tel' => '電話', 'email' => 'Email', 'zipcode' => '郵遞區號', 'city' => '縣市', 'town' => '鄉鎮區', 'address' => '地址'] as $k => $label)
         if (trim($f[$k] ?? '') === '') return "{$label}必填。";
     // 名錄的 add_data 會建一個待審核的名錄資料；「管理密碼」由名錄要求，這裡隨機產生，不給教會也不存明文
     $resp = dir_add(['ocname' => $f['name'], 'passwd' => bin2hex(random_bytes(8)), 'code' => 'TW', 'tel' => $f['tel'],
-                     'email1' => $f['email'] ?? '', 'zipcode' => $f['zipcode'] ?? '', 'city' => $f['city'], 'area' => $f['town'] ?? '',
+                     'email1' => trim($f['email']), 'zipcode' => trim($f['zipcode']), 'city' => trim($f['city']), 'town' => trim($f['town']),
                      // 小秘 10/07：申請內容開頭帶「【急難救助系統申請】」，她在名錄後台審核時依此辨識來源（名錄記不到金鑰）
                      'address' => '【急難救助系統申請】' . $f['address']]);
+    if (empty($resp['success']) || empty($resp['sn']))   // 名錄沒收下就不要記成「已送出」，否則會一直等不到核可
+        return '名錄沒有收下這筆申請：' . (string)($resp['error_message'] ?? $resp['message'] ?? '名錄回應異常') . '（請修正後再送一次）';
     $s = rdb()->prepare('INSERT INTO church_add_request (name, tel, email, zipcode, city, town, address, area_id, api_response, requested_by) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id');
     $s->execute([$f['name'], $f['tel'], $f['email'] ?? null, $f['zipcode'] ?? null, $f['city'], $f['town'] ?? null, $f['address'], $areaId, json_encode($resp, JSON_UNESCAPED_UNICODE), $u['id']]);
     audit('create', 'church_add_request', $s->fetchColumn(), ['name' => $f['name']]);
@@ -54,6 +57,30 @@ function church_add_approved(array $u, int $reqId, string $oid): ?string {
     rdb()->prepare("UPDATE church_add_request SET status='approved', oid=?, decided_at=now() WHERE id=?")->execute([$oid, $reqId]);
     audit('update', 'church_add_request', $reqId, ['status' => 'approved', 'oid' => $oid]);
     return null;
+}
+
+// 每天由 bin/church_sync.php 呼叫：對還在等名錄核可的申請查 add_status。
+// 核可 → 自動填回 oid 並綁定（等同人工按「登記名錄核可」）；查無 → 標為 rejected（名錄退件是直接刪除，查無就是被退或遺失，請同工確認後重送）。
+// 只處理有 sn 的申請（名錄回過 sn 的才查得到）。回傳 [核可筆數, 退件筆數, 仍審核中筆數]
+function church_add_check(): array {
+    $ok = $rej = $wait = 0;
+    $rows = rdb()->query("SELECT * FROM church_add_request WHERE status = 'submitted' ORDER BY id")->fetchAll();
+    foreach ($rows as $r) {
+        $sn = (string)(json_decode((string)$r['api_response'], true)['sn'] ?? '');
+        if ($sn === '') continue;
+        $st = dir_status($sn);
+        if (!empty($st['success']) && ($st['status'] ?? '') === 'approved' && !empty($st['oid'])) {
+            $sys = ['id' => null, 'role' => 'admin', 'region_id' => null];   // 系統自動綁定：區域沿用申請時同工選的
+            if (church_add_approved($sys, (int)$r['id'], (string)$st['oid']) === null) $ok++;
+        } elseif (empty($st['success']) && str_contains((string)($st['error_message'] ?? ''), '查無')) {
+            rdb()->prepare("UPDATE church_add_request SET status='rejected', decided_at=now() WHERE id=? AND status='submitted'")->execute([$r['id']]);
+            audit('update', 'church_add_request', $r['id'], ['status' => 'rejected', 'sn' => $sn, 'actor' => 'church_add_check']);
+            $rej++;
+        } else {
+            $wait++;
+        }
+    }
+    return [$ok, $rej, $wait];
 }
 
 // 可以提出急難申請的教會：已綁定且啟用（不在名錄、或名錄還沒核可的，church 表裡根本沒有它）

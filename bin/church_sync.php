@@ -3,3 +3,6 @@
 require __DIR__ . '/../lib/boot.php';
 [$n, $miss] = church_sync();
 echo "教會同步：更新 {$n}，名錄查無 {$miss}\n";
+[$a, $r, $w] = church_add_check();
+echo "名錄新增申請：核可綁定 {$a}，查無（退件）{$r}，審核中 {$w}
+";

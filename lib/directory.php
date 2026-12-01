@@ -41,10 +41,20 @@ function dir_get(string $oid): ?array {
     return isset($r['oid']) ? dir_norm($r) : null;
 }
 
-// 送名錄新增申請；回傳 API 回應（記錄用）
+// 送名錄新增申請；回傳 API 回應。成功：{success:true, sn, message}；失敗：{success:false, error_message}
+// 名錄必填九欄（小芯 2026-12-01 讀正式機程式確認）：ocname passwd code tel email1 city town zipcode address——沒有 area 這個欄位
 function dir_add(array $f): array {
-    if ($fx = dir_fixture()) return ['status' => 'fixture-ok'];
+    if ($fx = dir_fixture()) return $fx['add'] ?? ['success' => true, 'sn' => 1, 'message' => 'Save OK.'];
     return dir_http('/add_data', $f);
+}
+
+// 查新增申請的審核狀態（名錄 add_status，2026-12 新增）。
+// 審核中 {success:true,status:pending,oid:null}；核可 {success:true,status:approved,oid,closed_at}；
+// 查無 {success:false,error_message:"查無此申請。"}——序號不存在、被退件刪除、不是這把金鑰送的都回這句
+function dir_status(string $sn): array {
+    if (!preg_match('/^\d{1,10}$/', $sn)) return ['success' => false, 'error_message' => '序號格式不對'];
+    if ($fx = dir_fixture()) return $fx['status'][$sn] ?? ['success' => false, 'error_message' => '查無此申請。'];
+    return dir_http('/add_status/' . $sn);
 }
 
 function dir_norm(array $c): array {

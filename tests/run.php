@@ -124,10 +124,25 @@ ok(str_contains((string)church_bind($W, '900002', $aB), '所屬區辦'), '不能
 ok(str_contains((string)church_bind($W, '900001', $aA), '已經綁定'), '同一個 oid 不能綁兩次（oid 為唯一鍵）');
 ok(str_contains((string)church_bind($W, '999999', $aA), '查無'), '名錄沒有的 oid 綁不了');
 ok(church_can_apply('900001') && !church_can_apply('900003'), '只有已綁定的教會可以提出急難申請');
-ok(church_add_request($W, ['name' => '測試未登錄教會', 'tel' => '00-0000000', 'city' => '測試市', 'address' => '測試路9號', 'area_id' => $aA]) === null, '不在名錄的教會送出新增申請');
+ok(str_contains((string)church_add_request($W, ['name' => '測試未登錄教會', 'tel' => '00-0000000', 'city' => '測試市', 'address' => '測試路9號', 'area_id' => $aA]), '必填'), '新增申請缺 Email／郵遞區號／鄉鎮區擋下（名錄必填）');
+ok(church_add_request($W, ['name' => '測試未登錄教會', 'tel' => '00-0000000', 'email' => 'c@example.test', 'zipcode' => '100', 'city' => '測試市', 'town' => '測試區', 'address' => '測試路9號', 'area_id' => $aA]) === null, '不在名錄的教會送出新增申請');
 $addId = (int)$db->query("SELECT id FROM church_add_request ORDER BY id DESC LIMIT 1")->fetchColumn();
 ok(!church_can_apply('900003'), '名錄核可前仍不能申請');
 ok(church_add_approved($W, $addId, '900003') === null && church_can_apply('900003'), '名錄核可並填回 oid 後可以申請');
+// add_status 自動對帳（假資料：fixtures 的 status 表）
+$addSn = (string)(json_decode((string)$db->query("SELECT api_response FROM church_add_request WHERE id = $addId")->fetchColumn(), true)['sn'] ?? '');
+ok($addSn !== '', '新增申請記下名錄回的 sn');
+church_add_request($W, ['name' => '測試待核可教會', 'tel' => '00-1', 'email' => 'd@example.test', 'zipcode' => '100', 'city' => '測試市', 'town' => '測試區', 'address' => '測試路10號', 'area_id' => $aA]);
+$db->exec("UPDATE church_add_request SET api_response = '{\"success\":true,\"sn\":7002}' WHERE name = '測試待核可教會'");
+church_add_request($W, ['name' => '測試被退教會', 'tel' => '00-2', 'email' => 'e@example.test', 'zipcode' => '100', 'city' => '測試市', 'town' => '測試區', 'address' => '測試路11號', 'area_id' => $aA]);
+$db->exec("UPDATE church_add_request SET api_response = '{\"success\":true,\"sn\":7003}' WHERE name = '測試被退教會'");
+church_add_request($W, ['name' => '測試審核中教會', 'tel' => '00-3', 'email' => 'f@example.test', 'zipcode' => '100', 'city' => '測試市', 'town' => '測試區', 'address' => '測試路12號', 'area_id' => $aA]);
+$db->exec("UPDATE church_add_request SET api_response = '{\"success\":true,\"sn\":7004}' WHERE name = '測試審核中教會'");
+[$cOk, $cRej, $cWait] = church_add_check();
+$stOf = fn($n) => $db->query("SELECT status FROM church_add_request WHERE name = '$n'")->fetchColumn();
+ok($cOk === 1 && $stOf('測試待核可教會') === 'approved' && church_can_apply('900009'), 'add_status 核可 → 自動填回 oid 並綁定');
+ok($cRej === 1 && $stOf('測試被退教會') === 'rejected', 'add_status 查無 → 標為退件');
+ok($cWait === 1 && $stOf('測試審核中教會') === 'submitted', 'add_status 審核中 → 維持等待');
 
 echo "教會紀錄\n";
 ok(church_note_add($W, '900001', ['contact_kind' => '電訪', 'contact_content' => '測試電訪內容', 'note_date' => date('Y-m-d'), 'assessment' => '測試評估：合作順利', 'remark' => '測試備註']) === null, '區辦社工為自己區辦的教會新增紀錄');

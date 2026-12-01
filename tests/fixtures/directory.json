@@ -79,6 +79,13 @@
    "status": "approved",
    "oid": 900001,
    "closed_at": "2026-12-01 11:02:45"
+  },
+  "7008": {
+   "success": true,
+   "sn": 7008,
+   "status": "closed",
+   "oid": null,
+   "closed_at": "2026-12-01 14:20:00"
   }
  }
 }

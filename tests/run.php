@@ -141,6 +141,7 @@ $mk = function (string $name, int $sn, int $area, string $fp = 'fixture') use ($
 };
 $mk('測試待核可教會', 7002, $aA); $mk('測試查無教會', 7003, $aA); $mk('測試審核中教會', 7004, $aA);
 $mk('測試金鑰不一致教會', 7002, $aA, 'otherkey'); $mk('測試跨區衝突教會', 7006, $aB);
+$mk('測試結案不新增教會', 7008, $aA); $mk('測試舊申請無指紋教會', 7002, $aA, '');
 $k = church_add_check();
 $row = fn($n) => $db->query("SELECT status, api_response->'_check'->>'code' AS code FROM church_add_request WHERE name = '$n'")->fetch();
 ok($row('測試待核可教會')['status'] === 'approved' && church_can_apply('900009'), 'add_status 核可 → 交易內填回 oid 並綁定');
@@ -148,7 +149,16 @@ ok($row('測試查無教會')['status'] === 'submitted' && $row('測試查無教
 ok($row('測試審核中教會')['status'] === 'submitted' && $row('測試審核中教會')['code'] === 'pending', 'add_status 審核中 → 維持等待');
 ok($row('測試金鑰不一致教會')['status'] === 'submitted' && $row('測試金鑰不一致教會')['code'] === 'key_mismatch', '送出與查詢金鑰不同 → 不解讀結果，記金鑰不一致');
 ok($row('測試跨區衝突教會')['status'] === 'submitted' && $row('測試跨區衝突教會')['code'] === 'bind_failed', '核可但 oid 已綁在別區 → 不動、記綁定失敗');
-ok($k === ['approved' => 1, 'unconfirmed' => 2, 'pending' => 1, 'failed' => 1], '排程摘要四類筆數正確');
+ok($row('測試結案不新增教會')['status'] === 'rejected' && $row('測試結案不新增教會')['code'] === 'closed', 'add_status 結案不新增（closed）→ 改 rejected 停止輪詢、記結案');
+ok($row('測試舊申請無指紋教會')['status'] === 'submitted' && $row('測試舊申請無指紋教會')['code'] === 'key_unknown', '沒有 _key_fp 的舊申請 → 記「送出金鑰未記錄」，不說成金鑰不一致');
+ok($k === ['approved' => 1, 'closed' => 1, 'unconfirmed' => 3, 'pending' => 1, 'failed' => 1], '排程摘要五類筆數正確');
+// 同工手動「登記核可」走同一條交易化寫入（大沈 12/01 二審）
+$mk('測試手動同區已綁教會', 7090, $aA); $mid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試手動同區已綁教會'")->fetchColumn();
+ok(church_add_approved($W, $mid, '900009') === null && $row('測試手動同區已綁教會')['status'] === 'approved', '手動核可：oid 已綁在同一區域（前次綁好但改申請失敗）→ 重試只補登申請狀態');
+$mk('測試手動跨區教會', 7091, $aB); $xid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試手動跨區教會'")->fetchColumn();
+ok(str_contains((string)church_add_approved($W, $xid, '900003'), '所屬區辦') && $row('測試手動跨區教會')['status'] === 'submitted', '手動核可：別區的申請擋下、申請不動');
+$nb = (int)$db->query("SELECT count(*) FROM church")->fetchColumn();
+ok(str_contains((string)church_add_approved($W, $mid, '900009'), '找不到待處理') && (int)$db->query("SELECT count(*) FROM church")->fetchColumn() === $nb, '手動核可：已核可的申請再按一次不會重複寫');
 
 echo "教會紀錄\n";
 ok(church_note_add($W, '900001', ['contact_kind' => '電訪', 'contact_content' => '測試電訪內容', 'note_date' => date('Y-m-d'), 'assessment' => '測試評估：合作順利', 'remark' => '測試備註']) === null, '區辦社工為自己區辦的教會新增紀錄');

@@ -49,15 +49,10 @@ function church_add_request(array $u, array $f): ?string {
     return null;
 }
 
-// 名錄核可後：填回 oid，同時綁定為教會
+// 同工手動「登記核可」：跟排程走同一條交易化寫入（大沈 12/01 二審），另外檢查區域授權、綁定人記同工
 function church_add_approved(array $u, int $reqId, string $oid): ?string {
-    $r = rdb()->prepare("SELECT * FROM church_add_request WHERE id = ? AND status = 'submitted'"); $r->execute([$reqId]);
-    $row = $r->fetch();
-    if (!$row) return '找不到待處理的新增申請。';
-    if ($err = church_bind($u, $oid, (int)$row['area_id'])) return $err;
-    rdb()->prepare("UPDATE church_add_request SET status='approved', oid=?, decided_at=now() WHERE id=?")->execute([$oid, $reqId]);
-    audit('update', 'church_add_request', $reqId, ['status' => 'approved', 'oid' => $oid]);
-    return null;
+    if ($oid === '') return '請填名錄核可後的 oid。';
+    return church_add_bind_approved($reqId, $oid, $u);
 }
 
 // 每天由 bin/church_sync.php 呼叫：對還在等名錄核可的申請查 add_status。
@@ -65,21 +60,27 @@ function church_add_approved(array $u, int $reqId, string $oid): ?string {
 // ・核可 → 在交易內填回 oid 並綁定；oid 已綁在同一區域只補登申請狀態，綁在別區或區域已停用 → 不動、記原因待人工
 // ・查無 → 不自動退件。名錄對「別把金鑰送的」「被退件刪除」「序號不存在」都回查無，本地分不出，所以只記原因待人工確認；
 //   送出時記下金鑰指紋，現在的金鑰跟送出時不同就直接記「金鑰不一致」，不去解讀查無
+// ・結案不新增（closed，小芯 12/01 規格新增）→ 名錄同工看過決定不新增、不會再變 approved：申請改 rejected 停止輪詢，
+//   頁面「近 30 天名錄結案」提醒同工到名錄確認是否已有這間教會（有就用搜尋綁定）
+// ・沒有 _key_fp 的舊申請 → 記「送出金鑰未記錄」待人工，不當成金鑰不一致（大沈 12/01 二審）
 // ・只處理有 sn 的申請。每筆的最近一次查詢結果寫在 api_response._check（頁面顯示給同工）
-// 回傳 ['approved'=>n, 'unconfirmed'=>n, 'pending'=>n, 'failed'=>n]
+// 回傳 ['approved'=>n, 'closed'=>n, 'unconfirmed'=>n, 'pending'=>n, 'failed'=>n]
 function church_add_check(): array {
-    $c = ['approved' => 0, 'unconfirmed' => 0, 'pending' => 0, 'failed' => 0];
+    $c = ['approved' => 0, 'closed' => 0, 'unconfirmed' => 0, 'pending' => 0, 'failed' => 0];
     $fp = dir_key_fingerprint();
     $rows = rdb()->query("SELECT * FROM church_add_request WHERE status = 'submitted' ORDER BY id")->fetchAll();
     foreach ($rows as $r) {
         $resp = json_decode((string)$r['api_response'], true) ?: [];
         $sn = (string)($resp['sn'] ?? '');
         if ($sn === '') continue;
-        if (($resp['_key_fp'] ?? '') !== $fp) { church_add_note((int)$r['id'], 'key_mismatch', '送出時的名錄金鑰跟現在不同，查詢結果不可信，請人工到名錄確認'); $c['unconfirmed']++; continue; }
+        if (($resp['_key_fp'] ?? '') === '') { church_add_note((int)$r['id'], 'key_unknown', '送出金鑰未記錄（較早的申請），自動查詢不可靠，請人工到名錄確認這筆是否已核可'); $c['unconfirmed']++; continue; }
+        if ($resp['_key_fp'] !== $fp) { church_add_note((int)$r['id'], 'key_mismatch', '送出時的名錄金鑰跟現在不同，查詢結果不可信，請人工到名錄確認'); $c['unconfirmed']++; continue; }
         $st = dir_status($sn);
         if (!empty($st['success']) && ($st['status'] ?? '') === 'approved' && !empty($st['oid'])) {
             $err = church_add_bind_approved((int)$r['id'], (string)$st['oid']);
             if ($err === null) $c['approved']++; else { church_add_note((int)$r['id'], 'bind_failed', $err); $c['failed']++; }
+        } elseif (!empty($st['success']) && ($st['status'] ?? '') === 'closed') {
+            church_add_close((int)$r['id'], (string)($st['closed_at'] ?? '')); $c['closed']++;
         } elseif (!empty($st['success']) && ($st['status'] ?? '') === 'pending') {
             church_add_note((int)$r['id'], 'pending', '名錄審核中'); $c['pending']++;
         } elseif (empty($st['success']) && str_contains((string)($st['error_message'] ?? ''), '查無')) {
@@ -97,25 +98,37 @@ function church_add_note(int $reqId, string $code, string $msg): void {
         ->execute([$code, $msg, $reqId]);
 }
 
-// 名錄核可後由系統綁定：交易內完成「建教會＋申請改 approved＋稽核」，任何一步失敗整筆還原；回傳錯誤訊息或 null
-function church_add_bind_approved(int $reqId, string $oid): ?string {
+// 名錄結案不新增：申請改 rejected（不再輪詢），原因記在 _check
+function church_add_close(int $reqId, string $closedAt): void {
+    $msg = '名錄結案不新增' . ($closedAt !== '' ? "（{$closedAt}）" : '') . '：請到名錄確認是否已有這間教會，有就用上方搜尋綁定';
+    rdb()->prepare("UPDATE church_add_request SET status='rejected', decided_at=now(), api_response = COALESCE(api_response, '{}'::jsonb) || jsonb_build_object('_check', jsonb_build_object('code', 'closed', 'msg', ?::text, 'at', now())) WHERE id = ? AND status = 'submitted'")
+        ->execute([$msg, $reqId]);
+    audit('update', 'church_add_request', $reqId, ['status' => 'rejected', 'reason' => 'directory_closed', 'closed_at' => $closedAt, 'actor' => 'church_add_check']);
+}
+
+// 名錄核可後綁定（排程與同工手動共用）：交易內完成「建教會＋申請改 approved＋稽核」，任何一步失敗整筆還原；回傳錯誤訊息或 null
+// $u 給了＝同工手動：檢查區域授權、bound_by 記同工；沒給＝排程，bound_by 為 NULL
+// 同一 oid 已綁在同一區域只補登申請狀態（讓「綁好但改申請失敗」之後可以重試）
+function church_add_bind_approved(int $reqId, string $oid, ?array $u = null): ?string {
     $db = rdb(); $db->beginTransaction();
     try {
         $q = $db->prepare("SELECT x.*, a.active AS area_active FROM church_add_request x JOIN area a ON a.id = x.area_id WHERE x.id = ? AND x.status = 'submitted' FOR UPDATE OF x");
         $q->execute([$reqId]); $row = $q->fetch();
-        if (!$row) { $db->rollBack(); return '申請已不在待核可狀態'; }
+        if (!$row) { $db->rollBack(); return '找不到待處理的新增申請（可能已核可或結案）。'; }
+        if ($u !== null && !can_use_area($u, (int)$row['area_id'])) { $db->rollBack(); return '只能綁定到您所屬區辦底下的區域。'; }
+        $actor = $u !== null ? 'manual' : 'church_add_check';
         $ex = $db->prepare('SELECT area_id FROM church WHERE oid = ?'); $ex->execute([$oid]); $bound = $ex->fetchColumn();
         if ($bound !== false && (int)$bound !== (int)$row['area_id']) { $db->rollBack(); return "名錄核可的 oid {$oid} 已綁定在別的區域，請人工確認"; }
         if ($bound === false) {
             if (!$row['area_active']) { $db->rollBack(); return '申請時選的區域已停用，請人工改選區域後綁定'; }
             $cdir = dir_get($oid);
             if (!$cdir) { $db->rollBack(); return "名錄查無 oid {$oid}（可能尚未同步），下次再試"; }
-            $db->prepare('INSERT INTO church (oid, name, city, town, address, tel, email, president, area_id, bound_by) VALUES (?,?,?,?,?,?,?,?,?,NULL)')
-               ->execute([$cdir['oid'], $cdir['name'], $cdir['city'], $cdir['town'], $cdir['address'], $cdir['tel'], $cdir['email'], $cdir['president'], $row['area_id']]);
-            audit('create', 'church', $oid, ['area_id' => (int)$row['area_id'], 'name' => $cdir['name'], 'actor' => 'church_add_check']);
+            $db->prepare('INSERT INTO church (oid, name, city, town, address, tel, email, president, area_id, bound_by) VALUES (?,?,?,?,?,?,?,?,?,?)')
+               ->execute([$cdir['oid'], $cdir['name'], $cdir['city'], $cdir['town'], $cdir['address'], $cdir['tel'], $cdir['email'], $cdir['president'], $row['area_id'], $u['id'] ?? null]);
+            audit('create', 'church', $oid, ['area_id' => (int)$row['area_id'], 'name' => $cdir['name'], 'actor' => $actor]);
         }
         $db->prepare("UPDATE church_add_request SET status='approved', oid=?, decided_at=now() WHERE id=? AND status='submitted'")->execute([$oid, $reqId]);
-        audit('update', 'church_add_request', $reqId, ['status' => 'approved', 'oid' => $oid, 'already_bound' => $bound !== false, 'actor' => 'church_add_check']);
+        audit('update', 'church_add_request', $reqId, ['status' => 'approved', 'oid' => $oid, 'already_bound' => $bound !== false, 'actor' => $actor]);
         $db->commit();
         return null;
     } catch (Throwable $e) {

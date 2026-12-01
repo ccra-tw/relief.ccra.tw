@@ -104,8 +104,9 @@ function church_add_note(int $reqId, string $code, string $msg): void {
 // 回傳 null＝已結案；'gone'＝這段時間同工已先處理（不再是 submitted），什麼都不寫；其他字串＝失敗原因（整筆還原）
 function church_add_close(int $reqId, string $closedAt): ?string {
     $msg = '名錄結案不新增' . ($closedAt !== '' ? "（{$closedAt}）" : '') . '：請到名錄確認是否已有這間教會，有就用上方搜尋綁定';
-    $db = rdb(); $db->beginTransaction();
+    $db = rdb();
     try {
+        $db->beginTransaction();
         $u = $db->prepare("UPDATE church_add_request SET status='rejected', decided_at=now(), api_response = COALESCE(api_response, '{}'::jsonb) || jsonb_build_object('_check', jsonb_build_object('code', 'closed', 'msg', ?::text, 'at', now())) WHERE id = ? AND status = 'submitted' RETURNING id");
         $u->execute([$msg, $reqId]);
         if ($u->fetchColumn() === false) { $db->rollBack(); return 'gone'; }
@@ -113,8 +114,7 @@ function church_add_close(int $reqId, string $closedAt): ?string {
         $db->commit();
         return null;
     } catch (Throwable $e) {
-        if ($db->inTransaction()) $db->rollBack();
-        return '結案寫入失敗（錯誤編號 ' . church_err_ref('close', $reqId, $e) . '，請找資訊部）';
+        return '結案寫入失敗（錯誤編號 ' . church_tx_fail($db, 'close', $reqId, $e) . '，請找資訊部）';
     }
 }
 
@@ -122,8 +122,9 @@ function church_add_close(int $reqId, string $closedAt): ?string {
 // $u 給了＝同工手動：檢查區域授權、bound_by 記同工；沒給＝排程，bound_by 為 NULL
 // 同一 oid 已綁在同一區域只補登申請狀態（讓「綁好但改申請失敗」之後可以重試）
 function church_add_bind_approved(int $reqId, string $oid, ?array $u = null): ?string {
-    $db = rdb(); $db->beginTransaction();
+    $db = rdb();
     try {
+        $db->beginTransaction();
         $q = $db->prepare("SELECT x.*, a.active AS area_active FROM church_add_request x JOIN area a ON a.id = x.area_id WHERE x.id = ? AND x.status = 'submitted' FOR UPDATE OF x");
         $q->execute([$reqId]); $row = $q->fetch();
         if (!$row) { $db->rollBack(); return '找不到待處理的新增申請（可能已核可或結案）。'; }
@@ -144,15 +145,20 @@ function church_add_bind_approved(int $reqId, string $oid, ?array $u = null): ?s
         $db->commit();
         return null;
     } catch (Throwable $e) {
-        if ($db->inTransaction()) $db->rollBack();
-        return '綁定失敗（錯誤編號 ' . church_err_ref('bind', $reqId, $e) . '，請找資訊部）';
+        return '綁定失敗（錯誤編號 ' . church_tx_fail($db, 'bind', $reqId, $e) . '，請找資訊部）';
     }
 }
 
 // 資料庫例外的細節只進伺服器日誌，畫面與 _check 只放固定訊息＋錯誤編號（大沈 12/01：不把 SQL 錯誤內容顯示給同工）
-function church_err_ref(string $where, int $reqId, Throwable $e): string {
+// 大沈 12/01 二審附註：先產生編號並記下原始錯誤，再回滾；回滾本身失敗也用同一編號記下，任何一步都不讓編號路徑走不到
+function church_tx_fail(PDO $db, string $where, int $reqId, Throwable $e): string {
     $ref = date('md-His') . '-' . bin2hex(random_bytes(2));
     error_log("relief church_add $where req=$reqId ref=$ref " . get_class($e) . ': ' . $e->getMessage());
+    try {
+        if ($db->inTransaction()) $db->rollBack();
+    } catch (Throwable $r) {
+        error_log("relief church_add $where req=$reqId ref=$ref rollback-failed " . get_class($r) . ': ' . $r->getMessage());
+    }
     return $ref;
 }
 

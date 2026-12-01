@@ -164,6 +164,28 @@ $e = church_add_close($fid, '2026-12-01 14:20:00');
 $db->exec("DROP TRIGGER test_fail_audit ON audit_log"); $db->exec("DROP FUNCTION test_fail_audit()");
 ok(is_string($e) && $e !== 'gone' && $row('測試稽核失敗教會')['status'] === 'submitted' && $row('測試稽核失敗教會')['code'] === null, '結案：稽核寫入失敗 → 退件一併還原、申請仍待核可（下次再查）');
 ok(str_contains($e, '錯誤編號') && !str_contains($e, 'test audit failure'), '結案失敗訊息只給錯誤編號，不帶資料庫例外內容（細節進伺服器日誌）');
+// 大沈 12/01：畫面編號要能在伺服器日誌對到同一筆（原始錯誤）；綁定失敗與排程的 _check 也一樣不帶例外內容
+$elog = tempnam(sys_get_temp_dir(), 'rlog'); $oldlog = ini_set('error_log', $elog);
+$refOf = fn($m) => preg_match('/錯誤編號 ([0-9-]+-[0-9a-f]{4})/u', (string)$m, $mm) ? $mm[1] : '';
+$mk('測試稽核失敗教會二', 7008, $aA); $fid2 = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試稽核失敗教會二'")->fetchColumn();
+$db->exec("CREATE OR REPLACE FUNCTION test_fail_audit() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN IF NEW.target_type = 'church_add_request' AND NEW.target_id = '$fid2' THEN RAISE EXCEPTION 'test audit failure'; END IF; RETURN NEW; END \$\$");
+$db->exec("CREATE TRIGGER test_fail_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION test_fail_audit()");
+$e2 = church_add_close($fid2, '2026-12-01 14:20:00'); $r2 = $refOf($e2);
+$db->exec("DROP TRIGGER test_fail_audit ON audit_log"); $db->exec("DROP FUNCTION test_fail_audit()");
+$lg = (string)file_get_contents($elog);
+ok($r2 !== '' && str_contains($lg, "ref=$r2") && str_contains($lg, 'test audit failure'), '結案失敗：畫面的錯誤編號在伺服器日誌找得到，且日誌有原始錯誤');
+$mk('測試綁定失敗教會', 7002, $aA); $bid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試綁定失敗教會'")->fetchColumn();
+$db->exec("DELETE FROM church WHERE oid = '900009'");   // 讓綁定走「建教會」那條
+$db->exec("CREATE OR REPLACE FUNCTION test_fail_church() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN RAISE EXCEPTION 'test bind failure'; END \$\$");
+$db->exec("CREATE TRIGGER test_fail_church BEFORE INSERT ON church FOR EACH ROW EXECUTE FUNCTION test_fail_church()");
+$eb = church_add_approved($W, $bid, '900009'); $rb = $refOf($eb);
+church_add_check();
+$db->exec("DROP TRIGGER test_fail_church ON church"); $db->exec("DROP FUNCTION test_fail_church()");
+$lg = (string)file_get_contents($elog); ini_set('error_log', $oldlog === false ? '' : $oldlog); @unlink($elog);
+$ck = json_decode((string)$db->query("SELECT api_response FROM church_add_request WHERE id = $bid")->fetchColumn(), true)['_check'] ?? [];
+ok($rb !== '' && !str_contains($eb, 'test bind failure') && str_contains($lg, "ref=$rb") && str_contains($lg, 'test bind failure'), '手動綁定失敗：畫面只有錯誤編號，日誌同一編號有原始錯誤');
+ok(($ck['code'] ?? '') === 'bind_failed' && str_contains($ck['msg'] ?? '', '錯誤編號') && !str_contains($ck['msg'] ?? '', 'test bind failure'), '排程綁定失敗：_check 只記錯誤編號，不含例外內容');
+ok($row('測試綁定失敗教會')['status'] === 'submitted', '綁定失敗：申請維持待核可（整筆還原）');
 // 同工手動「登記核可」走同一條交易化寫入（大沈 12/01 二審）
 $mk('測試手動同區已綁教會', 7090, $aA); $mid = (int)$db->query("SELECT id FROM church_add_request WHERE name = '測試手動同區已綁教會'")->fetchColumn();
 ok(church_add_approved($W, $mid, '900009') === null && $row('測試手動同區已綁教會')['status'] === 'approved', '手動核可：oid 已綁在同一區域（前次綁好但改申請失敗）→ 重試只補登申請狀態');

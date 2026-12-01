@@ -129,20 +129,26 @@ ok(church_add_request($W, ['name' => '測試未登錄教會', 'tel' => '00-00000
 $addId = (int)$db->query("SELECT id FROM church_add_request ORDER BY id DESC LIMIT 1")->fetchColumn();
 ok(!church_can_apply('900003'), '名錄核可前仍不能申請');
 ok(church_add_approved($W, $addId, '900003') === null && church_can_apply('900003'), '名錄核可並填回 oid 後可以申請');
-// add_status 自動對帳（假資料：fixtures 的 status 表）
+// add_status 自動對帳（假資料：fixtures 的 status 表；大沈 12/01 審查後改：查無不自動退件、綁定在交易內、失敗記原因）
+$sent = $GLOBALS['dir_last_add'] ?? [];
+ok(!array_diff(DIR_ADD_REQUIRED, array_keys(array_filter($sent, fn($v) => trim((string)$v) !== ''))) && !array_key_exists('area', $sent), '送名錄的欄位含必填九欄（town 不是 area）');
+ok(str_contains((string)(dir_add(['ocname' => 'x', 'passwd' => 'x', 'code' => 'TW', 'tel' => '1', 'email1' => 'a@b', 'city' => 'c', 'area' => 'd', 'zipcode' => '1', 'address' => 'e'])['error_message'] ?? ''), 'town'), '假名錄也照必填檢查（送 area 不送 town 會被擋）');
 $addSn = (string)(json_decode((string)$db->query("SELECT api_response FROM church_add_request WHERE id = $addId")->fetchColumn(), true)['sn'] ?? '');
 ok($addSn !== '', '新增申請記下名錄回的 sn');
-church_add_request($W, ['name' => '測試待核可教會', 'tel' => '00-1', 'email' => 'd@example.test', 'zipcode' => '100', 'city' => '測試市', 'town' => '測試區', 'address' => '測試路10號', 'area_id' => $aA]);
-$db->exec("UPDATE church_add_request SET api_response = '{\"success\":true,\"sn\":7002}' WHERE name = '測試待核可教會'");
-church_add_request($W, ['name' => '測試被退教會', 'tel' => '00-2', 'email' => 'e@example.test', 'zipcode' => '100', 'city' => '測試市', 'town' => '測試區', 'address' => '測試路11號', 'area_id' => $aA]);
-$db->exec("UPDATE church_add_request SET api_response = '{\"success\":true,\"sn\":7003}' WHERE name = '測試被退教會'");
-church_add_request($W, ['name' => '測試審核中教會', 'tel' => '00-3', 'email' => 'f@example.test', 'zipcode' => '100', 'city' => '測試市', 'town' => '測試區', 'address' => '測試路12號', 'area_id' => $aA]);
-$db->exec("UPDATE church_add_request SET api_response = '{\"success\":true,\"sn\":7004}' WHERE name = '測試審核中教會'");
-[$cOk, $cRej, $cWait] = church_add_check();
-$stOf = fn($n) => $db->query("SELECT status FROM church_add_request WHERE name = '$n'")->fetchColumn();
-ok($cOk === 1 && $stOf('測試待核可教會') === 'approved' && church_can_apply('900009'), 'add_status 核可 → 自動填回 oid 並綁定');
-ok($cRej === 1 && $stOf('測試被退教會') === 'rejected', 'add_status 查無 → 標為退件');
-ok($cWait === 1 && $stOf('測試審核中教會') === 'submitted', 'add_status 審核中 → 維持等待');
+$mk = function (string $name, int $sn, int $area, string $fp = 'fixture') use ($db, $W) {
+    $db->prepare("INSERT INTO church_add_request (name, tel, email, zipcode, city, town, address, area_id, api_response, requested_by) VALUES (?,'00','t@example.test','100','測試市','測試區','測試路',?,?::jsonb,?)")
+       ->execute([$name, $area, json_encode(['success' => true, 'sn' => $sn, '_key_fp' => $fp]), $W['id']]);
+};
+$mk('測試待核可教會', 7002, $aA); $mk('測試查無教會', 7003, $aA); $mk('測試審核中教會', 7004, $aA);
+$mk('測試金鑰不一致教會', 7002, $aA, 'otherkey'); $mk('測試跨區衝突教會', 7006, $aB);
+$k = church_add_check();
+$row = fn($n) => $db->query("SELECT status, api_response->'_check'->>'code' AS code FROM church_add_request WHERE name = '$n'")->fetch();
+ok($row('測試待核可教會')['status'] === 'approved' && church_can_apply('900009'), 'add_status 核可 → 交易內填回 oid 並綁定');
+ok($row('測試查無教會')['status'] === 'submitted' && $row('測試查無教會')['code'] === 'not_found', 'add_status 查無 → 不自動退件，記「待人工確認」');
+ok($row('測試審核中教會')['status'] === 'submitted' && $row('測試審核中教會')['code'] === 'pending', 'add_status 審核中 → 維持等待');
+ok($row('測試金鑰不一致教會')['status'] === 'submitted' && $row('測試金鑰不一致教會')['code'] === 'key_mismatch', '送出與查詢金鑰不同 → 不解讀結果，記金鑰不一致');
+ok($row('測試跨區衝突教會')['status'] === 'submitted' && $row('測試跨區衝突教會')['code'] === 'bind_failed', '核可但 oid 已綁在別區 → 不動、記綁定失敗');
+ok($k === ['approved' => 1, 'unconfirmed' => 2, 'pending' => 1, 'failed' => 1], '排程摘要四類筆數正確');
 
 echo "教會紀錄\n";
 ok(church_note_add($W, '900001', ['contact_kind' => '電訪', 'contact_content' => '測試電訪內容', 'note_date' => date('Y-m-d'), 'assessment' => '測試評估：合作順利', 'remark' => '測試備註']) === null, '區辦社工為自己區辦的教會新增紀錄');

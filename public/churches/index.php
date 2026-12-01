@@ -46,8 +46,8 @@ echo "<h2>名錄新增申請（不在名錄的教會）</h2><form method=post cl
 echo '<label>教會名稱<input name=name required></label><label>電話<input name=tel required></label><label>Email<input name=email type=email required></label>';
 echo '<label>郵遞區號<input name=zipcode required></label><label>縣市<input name=city required></label><label>鄉鎮區<input name=town required></label><label>地址<input name=address required></label>';
 echo "<label>所屬區域$areaSel</label><button>送出名錄新增申請</button></form>";
-if ($adds) { echo '<h3>等待名錄核可</h3><table><tr><th>名稱</th><th>送出</th><th>名錄核可後填 oid</th></tr>';
-    foreach ($adds as $x) echo '<tr><td>' . h($x['name']) . '</td><td>' . h(date('m-d', strtotime($x['created_at']))) . "</td><td><form method=post><input type=hidden name=csrf value=\"$tok\"><input type=hidden name=act value=add_ok><input type=hidden name=id value=\"{$x['id']}\"><input name=oid size=8 placeholder=oid> <button>登記核可</button></form></td></tr>";
+if ($adds) { echo '<h3>等待名錄核可</h3><table><tr><th>名稱</th><th>送出</th><th>自動查詢結果</th><th>名錄核可後填 oid</th></tr>';
+    foreach ($adds as $x) echo '<tr><td>' . h($x['name']) . '</td><td>' . h(date('m-d', strtotime($x['created_at']))) . '</td><td data-label=自動查詢>' . h((string)(json_decode((string)$x['api_response'], true)['_check']['msg'] ?? '尚未查詢')) . "</td><td><form method=post><input type=hidden name=csrf value=\"$tok\"><input type=hidden name=act value=add_ok><input type=hidden name=id value=\"{$x['id']}\"><input name=oid size=8 placeholder=oid> <button>登記核可</button></form></td></tr>";
     echo '</table>'; }
 
 if ($u['role'] === 'region_worker') {

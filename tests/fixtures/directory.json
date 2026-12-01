@@ -72,6 +72,13 @@
    "sn": 7004,
    "status": "pending",
    "oid": null
+  },
+  "7006": {
+   "success": true,
+   "sn": 7006,
+   "status": "approved",
+   "oid": 900001,
+   "closed_at": "2026-12-01 11:02:45"
   }
  }
 }

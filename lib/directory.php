@@ -3,10 +3,17 @@
 // 測試接縫：命令列且 RELIEF_TEST_DIR 指向一個 JSON 檔時，改讀假資料（{"churches":[{oid,ocname,...}]}），不碰真的 API。
 const DIR_BASE = 'https://church.oursweb.net';
 const DIR_INI  = '/etc/relief/directory.ini';
+const DIR_ADD_REQUIRED = ['ocname', 'passwd', 'code', 'tel', 'email1', 'city', 'town', 'zipcode', 'address'];   // 名錄 add_data 必填（小芯 12/01 讀正式機確認）
 
 function dir_fixture(): ?array {
     $f = test_seam() ? getenv('RELIEF_TEST_DIR') : false;
     return $f ? json_decode((string)file_get_contents($f), true) : null;
+}
+
+// 金鑰指紋（不存金鑰本身）：用來確認送出申請與查詢狀態用的是同一把
+function dir_key_fingerprint(): string {
+    if (dir_fixture()) return getenv('RELIEF_TEST_KEYFP') ?: 'fixture';
+    return substr(hash('sha256', dir_key()), 0, 12);
 }
 
 function dir_key(): string {
@@ -44,7 +51,12 @@ function dir_get(string $oid): ?array {
 // 送名錄新增申請；回傳 API 回應。成功：{success:true, sn, message}；失敗：{success:false, error_message}
 // 名錄必填九欄（小芯 2026-12-01 讀正式機程式確認）：ocname passwd code tel email1 city town zipcode address——沒有 area 這個欄位
 function dir_add(array $f): array {
-    if ($fx = dir_fixture()) return $fx['add'] ?? ['success' => true, 'sn' => 1, 'message' => 'Save OK.'];
+    if ($fx = dir_fixture()) {
+        // 假資料也照名錄的必填檢查走，讓測試抓得到欄位送錯（大沈 12/01：假回應不能忽略送出的欄位）
+        $GLOBALS['dir_last_add'] = $f;
+        foreach (DIR_ADD_REQUIRED as $k) if (trim((string)($f[$k] ?? '')) === '') return ['success' => false, 'error_message' => "缺少 {$k} 必填欄位。"];
+        return $fx['add'] ?? ['success' => true, 'sn' => 1, 'message' => 'Save OK.'];
+    }
     return dir_http('/add_data', $f);
 }
 

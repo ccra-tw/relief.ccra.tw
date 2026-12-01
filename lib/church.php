@@ -42,6 +42,7 @@ function church_add_request(array $u, array $f): ?string {
                      'address' => '【急難救助系統申請】' . $f['address']]);
     if (empty($resp['success']) || empty($resp['sn']))   // 名錄沒收下就不要記成「已送出」，否則會一直等不到核可
         return '名錄沒有收下這筆申請：' . (string)($resp['error_message'] ?? $resp['message'] ?? '名錄回應異常') . '（請修正後再送一次）';
+    $resp['_key_fp'] = dir_key_fingerprint();   // 送出時用的是哪一把金鑰（只存指紋）；查 add_status 前比對
     $s = rdb()->prepare('INSERT INTO church_add_request (name, tel, email, zipcode, city, town, address, area_id, api_response, requested_by) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id');
     $s->execute([$f['name'], $f['tel'], $f['email'] ?? null, $f['zipcode'] ?? null, $f['city'], $f['town'] ?? null, $f['address'], $areaId, json_encode($resp, JSON_UNESCAPED_UNICODE), $u['id']]);
     audit('create', 'church_add_request', $s->fetchColumn(), ['name' => $f['name']]);
@@ -60,27 +61,67 @@ function church_add_approved(array $u, int $reqId, string $oid): ?string {
 }
 
 // 每天由 bin/church_sync.php 呼叫：對還在等名錄核可的申請查 add_status。
-// 核可 → 自動填回 oid 並綁定（等同人工按「登記名錄核可」）；查無 → 標為 rejected（名錄退件是直接刪除，查無就是被退或遺失，請同工確認後重送）。
-// 只處理有 sn 的申請（名錄回過 sn 的才查得到）。回傳 [核可筆數, 退件筆數, 仍審核中筆數]
+// 大沈 12/01 審查後的規則：
+// ・核可 → 在交易內填回 oid 並綁定；oid 已綁在同一區域只補登申請狀態，綁在別區或區域已停用 → 不動、記原因待人工
+// ・查無 → 不自動退件。名錄對「別把金鑰送的」「被退件刪除」「序號不存在」都回查無，本地分不出，所以只記原因待人工確認；
+//   送出時記下金鑰指紋，現在的金鑰跟送出時不同就直接記「金鑰不一致」，不去解讀查無
+// ・只處理有 sn 的申請。每筆的最近一次查詢結果寫在 api_response._check（頁面顯示給同工）
+// 回傳 ['approved'=>n, 'unconfirmed'=>n, 'pending'=>n, 'failed'=>n]
 function church_add_check(): array {
-    $ok = $rej = $wait = 0;
+    $c = ['approved' => 0, 'unconfirmed' => 0, 'pending' => 0, 'failed' => 0];
+    $fp = dir_key_fingerprint();
     $rows = rdb()->query("SELECT * FROM church_add_request WHERE status = 'submitted' ORDER BY id")->fetchAll();
     foreach ($rows as $r) {
-        $sn = (string)(json_decode((string)$r['api_response'], true)['sn'] ?? '');
+        $resp = json_decode((string)$r['api_response'], true) ?: [];
+        $sn = (string)($resp['sn'] ?? '');
         if ($sn === '') continue;
+        if (($resp['_key_fp'] ?? '') !== $fp) { church_add_note((int)$r['id'], 'key_mismatch', '送出時的名錄金鑰跟現在不同，查詢結果不可信，請人工到名錄確認'); $c['unconfirmed']++; continue; }
         $st = dir_status($sn);
         if (!empty($st['success']) && ($st['status'] ?? '') === 'approved' && !empty($st['oid'])) {
-            $sys = ['id' => null, 'role' => 'admin', 'region_id' => null];   // 系統自動綁定：區域沿用申請時同工選的
-            if (church_add_approved($sys, (int)$r['id'], (string)$st['oid']) === null) $ok++;
+            $err = church_add_bind_approved((int)$r['id'], (string)$st['oid']);
+            if ($err === null) $c['approved']++; else { church_add_note((int)$r['id'], 'bind_failed', $err); $c['failed']++; }
+        } elseif (!empty($st['success']) && ($st['status'] ?? '') === 'pending') {
+            church_add_note((int)$r['id'], 'pending', '名錄審核中'); $c['pending']++;
         } elseif (empty($st['success']) && str_contains((string)($st['error_message'] ?? ''), '查無')) {
-            rdb()->prepare("UPDATE church_add_request SET status='rejected', decided_at=now() WHERE id=? AND status='submitted'")->execute([$r['id']]);
-            audit('update', 'church_add_request', $r['id'], ['status' => 'rejected', 'sn' => $sn, 'actor' => 'church_add_check']);
-            $rej++;
+            church_add_note((int)$r['id'], 'not_found', '名錄查無這筆申請（可能已被退件），請人工到名錄確認後決定重送或標為退件'); $c['unconfirmed']++;
         } else {
-            $wait++;
+            church_add_note((int)$r['id'], 'error', '名錄回應異常：' . mb_substr(json_encode($st, JSON_UNESCAPED_UNICODE), 0, 200)); $c['failed']++;
         }
     }
-    return [$ok, $rej, $wait];
+    return $c;
+}
+
+// 把最近一次自動查詢的結果記在申請上（不改 status）
+function church_add_note(int $reqId, string $code, string $msg): void {
+    rdb()->prepare("UPDATE church_add_request SET api_response = COALESCE(api_response, '{}'::jsonb) || jsonb_build_object('_check', jsonb_build_object('code', ?::text, 'msg', ?::text, 'at', now())) WHERE id = ?")
+        ->execute([$code, $msg, $reqId]);
+}
+
+// 名錄核可後由系統綁定：交易內完成「建教會＋申請改 approved＋稽核」，任何一步失敗整筆還原；回傳錯誤訊息或 null
+function church_add_bind_approved(int $reqId, string $oid): ?string {
+    $db = rdb(); $db->beginTransaction();
+    try {
+        $q = $db->prepare("SELECT x.*, a.active AS area_active FROM church_add_request x JOIN area a ON a.id = x.area_id WHERE x.id = ? AND x.status = 'submitted' FOR UPDATE OF x");
+        $q->execute([$reqId]); $row = $q->fetch();
+        if (!$row) { $db->rollBack(); return '申請已不在待核可狀態'; }
+        $ex = $db->prepare('SELECT area_id FROM church WHERE oid = ?'); $ex->execute([$oid]); $bound = $ex->fetchColumn();
+        if ($bound !== false && (int)$bound !== (int)$row['area_id']) { $db->rollBack(); return "名錄核可的 oid {$oid} 已綁定在別的區域，請人工確認"; }
+        if ($bound === false) {
+            if (!$row['area_active']) { $db->rollBack(); return '申請時選的區域已停用，請人工改選區域後綁定'; }
+            $cdir = dir_get($oid);
+            if (!$cdir) { $db->rollBack(); return "名錄查無 oid {$oid}（可能尚未同步），下次再試"; }
+            $db->prepare('INSERT INTO church (oid, name, city, town, address, tel, email, president, area_id, bound_by) VALUES (?,?,?,?,?,?,?,?,?,NULL)')
+               ->execute([$cdir['oid'], $cdir['name'], $cdir['city'], $cdir['town'], $cdir['address'], $cdir['tel'], $cdir['email'], $cdir['president'], $row['area_id']]);
+            audit('create', 'church', $oid, ['area_id' => (int)$row['area_id'], 'name' => $cdir['name'], 'actor' => 'church_add_check']);
+        }
+        $db->prepare("UPDATE church_add_request SET status='approved', oid=?, decided_at=now() WHERE id=? AND status='submitted'")->execute([$oid, $reqId]);
+        audit('update', 'church_add_request', $reqId, ['status' => 'approved', 'oid' => $oid, 'already_bound' => $bound !== false, 'actor' => 'church_add_check']);
+        $db->commit();
+        return null;
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        return '綁定失敗：' . mb_substr($e->getMessage(), 0, 150);
+    }
 }
 
 // 可以提出急難申請的教會：已綁定且啟用（不在名錄、或名錄還沒核可的，church 表裡根本沒有它）
